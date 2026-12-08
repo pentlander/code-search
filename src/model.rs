@@ -305,6 +305,12 @@ pub fn mean_pool_normalize(
 
 // ─── Embedder wrapper ──────────────────────────────────────────────────
 
+/// MLX keeps freed GPU buffers for reuse, by default up to most of system
+/// memory. Batches of different sizes need differently sized buffers, so over
+/// a large index the cache grew to tens of GB. One batch of 32 needs well
+/// under this.
+const MLX_CACHE_LIMIT_BYTES: usize = 512 << 20;
+
 pub struct Embedder {
     model: NomicBertModel,
     tokenizer: Tokenizer,
@@ -313,6 +319,9 @@ pub struct Embedder {
 impl Embedder {
     /// Load model from safetensors directory and tokenizer path.
     pub fn load(model_dir: &Path, tokenizer_path: &Path) -> Result<Self, String> {
+        mlx_rs::memory::set_cache_limit(MLX_CACHE_LIMIT_BYTES)
+            .map_err(|e| format!("Failed to limit MLX cache: {}", e))?;
+
         let config_str = std::fs::read_to_string(model_dir.join("config.json"))
             .map_err(|e| format!("Failed to read config.json: {}", e))?;
         let config: NomicBertConfig = serde_json::from_str(&config_str)
@@ -363,6 +372,9 @@ impl Embedder {
                 results.push(data[i * d..(i + 1) * d].to_vec());
             }
         }
+        // Release cached buffers between calls; the next call may need
+        // different sizes.
+        mlx_rs::memory::clear_cache().map_err(|e| format!("Failed to clear MLX cache: {}", e))?;
 
         Ok(results)
     }
