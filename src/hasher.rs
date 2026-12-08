@@ -4,6 +4,10 @@ use xxhash_rust::xxh64::xxh64;
 
 /// Hash file content, returning a hex string.
 pub fn hash_content(content: &str) -> String {
-    let h = xxh64(content.as_bytes(), 0);
-    format!("{:016x}", h)
+    hash_bytes(content.as_bytes())
+}
+
+/// Hash raw bytes, so files need not be valid UTF-8 to be compared.
+pub fn hash_bytes(bytes: &[u8]) -> String {
+    format!("{:016x}", xxh64(bytes, 0))
 }

@@ -1,21 +1,19 @@
 //! code-search: Standalone CLI for semantic code search and tree-sitter navigation.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::time::Duration;
 
 use clap::{Parser as ClapParser, Subcommand};
 
 use code_search::db::SearchDB;
-use code_search::indexer;
+use code_search::indexer::{self, IndexOptions, IndexStats};
 use code_search::model::Embedder;
 use code_search::nav::{self, Categories, InspectOptions, InspectTarget, Role};
 use code_search::parser::ParserCache;
 use code_search::search::multi_query_search;
 use code_search::symbols::{extract_symbols, format_outline, format_symbols, ExtractOptions};
 use code_search::walker::collect_files;
-
-const CACHE_DIR: &str = ".code-search-cache";
-const DB_FILE: &str = "index.db";
+use code_search::workspace::Workspace;
 
 const DEFAULT_MAX_LINES: usize = 2000;
 const DEFAULT_MAX_BYTES: usize = 50 * 1024;
@@ -37,7 +35,7 @@ enum Commands {
         #[arg(long, default_value = ".")]
         path: String,
 
-        /// Path to the SQLite database
+        /// SQLite database (default: $CODE_SEARCH_DB, else one per repository in ~/.cache/semantic-search/indexes)
         #[arg(long)]
         db: Option<String>,
 
@@ -70,6 +68,15 @@ enum Commands {
         /// Filter by symbol kind
         #[arg(long)]
         kind: Option<String>,
+
+        /// Stop indexing new or modified files after this many seconds and
+        /// search what is indexed; the next search continues
+        #[arg(long, value_name = "SECONDS")]
+        index_budget: Option<f64>,
+
+        /// SQLite database (default: $CODE_SEARCH_DB, else one per repository in ~/.cache/semantic-search/indexes)
+        #[arg(long)]
+        db: Option<String>,
 
         /// Output as JSON
         #[arg(long)]
@@ -151,46 +158,67 @@ enum Commands {
         /// Directory to check (default: current directory)
         #[arg(long, default_value = ".")]
         path: String,
+
+        /// SQLite database (default: $CODE_SEARCH_DB, else one per repository in ~/.cache/semantic-search/indexes)
+        #[arg(long)]
+        db: Option<String>,
     },
 }
 
 // ─── Helpers ───────────────────────────────────────────────────────────
 
-fn find_repo_root(dir: &Path) -> PathBuf {
-    let output = Command::new("git")
-        .args(["rev-parse", "--show-toplevel"])
-        .current_dir(dir)
-        .output();
-    match output {
-        Ok(o) if o.status.success() => {
-            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            PathBuf::from(s)
-        }
-        _ => dir.to_path_buf(),
-    }
+/// Resolve `path`, the workspace containing it, and its repository's
+/// index database (shared by all of the repository's workspaces).
+fn locate(path: &str, db_arg: Option<&str>) -> Result<(PathBuf, Workspace, PathBuf), String> {
+    let target_dir = std::fs::canonicalize(path)
+        .map_err(|e| format!("Cannot resolve path {}: {}", path, e))?;
+    let workspace = Workspace::locate(&target_dir);
+    let db_path = match db_arg
+        .map(str::to_string)
+        .or_else(|| std::env::var("CODE_SEARCH_DB").ok().filter(|p| !p.is_empty()))
+    {
+        Some(p) => PathBuf::from(p),
+        None => workspace.db_path(&cache_dir().join("indexes")),
+    };
+    Ok((target_dir, workspace, db_path))
 }
 
-fn resolve_db_path(db_arg: Option<&str>, repo_root: &Path) -> PathBuf {
-    match db_arg {
-        Some(p) => PathBuf::from(p),
-        None => repo_root.join(CACHE_DIR).join(DB_FILE),
-    }
+fn cache_dir() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+    PathBuf::from(home).join(".cache").join("semantic-search")
+}
+
+fn index_with_progress(
+    target_dir: &Path,
+    workspace: &Workspace,
+    db: &mut SearchDB,
+    embedder: &mut Embedder,
+    force: bool,
+    budget: Option<Duration>,
+) -> Result<IndexStats, String> {
+    let mut parser_cache = ParserCache::new();
+    indexer::index_directory(
+        target_dir,
+        workspace,
+        db,
+        embedder,
+        &mut parser_cache,
+        &IndexOptions {
+            force,
+            budget,
+            on_progress: &|msg| eprintln!("{}", msg),
+        },
+    )
 }
 
 fn model_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-    PathBuf::from(home)
-        .join(".cache")
-        .join("semantic-search")
+    cache_dir()
         .join("models")
         .join("CodeRankEmbed-safetensors")
 }
 
 fn tokenizer_path() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-    PathBuf::from(home)
-        .join(".cache")
-        .join("semantic-search")
+    cache_dir()
         .join("models")
         .join("CodeRankEmbed-onnx-q8")
         .join("tokenizer.json")
@@ -235,40 +263,37 @@ fn truncate_output(text: &str) -> String {
 // ─── Command implementations ───────────────────────────────────────────
 
 fn cmd_index(path: &str, db_arg: Option<&str>, force: bool) -> Result<(), String> {
-    let target_dir = std::fs::canonicalize(path)
-        .map_err(|e| format!("Cannot resolve path {}: {}", path, e))?;
-    let repo_root = find_repo_root(&target_dir);
-    let db_path = resolve_db_path(db_arg, &repo_root);
-
+    let (target_dir, workspace, db_path) = locate(path, db_arg)?;
     let mut db = SearchDB::open(&db_path).map_err(|e| format!("DB error: {}", e))?;
     let mut embedder = Embedder::load(&model_dir(), &tokenizer_path())?;
-    let mut parser_cache = ParserCache::new();
 
-    let stats = indexer::index_directory(
-        &target_dir,
-        &repo_root,
-        &mut db,
-        &mut embedder,
-        &mut parser_cache,
-        force,
-        &|msg| eprintln!("{}", msg),
-    )?;
+    let stats = index_with_progress(&target_dir, &workspace, &mut db, &mut embedder, force, None)?;
 
     eprintln!(
-        "Index complete: {} symbols from {} files ({}ms, {} embedded, {} reused)",
-        stats.symbols_indexed,
-        stats.files_indexed,
-        stats.index_time_ms,
+        "Index complete in {}ms: {} files scanned, {} unchanged, {} shared with another version or workspace, {} parsed; {} symbols embedded, {} reused",
+        stats.elapsed_ms,
+        stats.files_scanned,
+        stats.files_unchanged,
+        stats.files_linked,
+        stats.files_parsed,
         stats.symbols_embedded,
         stats.symbols_reused,
     );
+    if stats.files_failed > 0 {
+        eprintln!("  {} files could not be read or parsed", stats.files_failed);
+    }
     if stats.files_deleted > 0 {
         eprintln!("  {} files removed from index", stats.files_deleted);
     }
+    if stats.workspaces_pruned > 0 {
+        eprintln!("  {} deleted workspaces forgotten", stats.workspaces_pruned);
+    }
+    eprintln!("  Database: {}", db_path.display());
 
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_search(
     queries: &[String],
     path: &str,
@@ -276,42 +301,32 @@ fn cmd_search(
     threshold: f64,
     language: Option<&str>,
     kind: Option<&str>,
+    index_budget: Option<f64>,
+    db_arg: Option<&str>,
     json: bool,
 ) -> Result<(), String> {
-    let target_dir = std::fs::canonicalize(path)
-        .map_err(|e| format!("Cannot resolve path {}: {}", path, e))?;
-    let repo_root = find_repo_root(&target_dir);
-    let db_path = resolve_db_path(None, &repo_root);
-
+    let (target_dir, workspace, db_path) = locate(path, db_arg)?;
     let mut db = SearchDB::open(&db_path).map_err(|e| format!("DB error: {}", e))?;
     let mut embedder = Embedder::load(&model_dir(), &tokenizer_path())?;
-    let mut parser_cache = ParserCache::new();
 
-    // Incremental index update
-    let _index_stats = indexer::index_directory(
-        &target_dir,
-        &repo_root,
-        &mut db,
-        &mut embedder,
-        &mut parser_cache,
-        false,
-        &|msg| eprintln!("{}", msg),
-    )?;
+    let budget = index_budget
+        .map(|secs| Duration::try_from_secs_f64(secs.max(0.0)))
+        .transpose()
+        .map_err(|e| format!("Invalid --index-budget: {}", e))?;
+    let index_stats = index_with_progress(&target_dir, &workspace, &mut db, &mut embedder, false, budget)?;
 
     // Path prefix for scoping
-    let path_prefix = if target_dir != repo_root {
-        target_dir
-            .strip_prefix(&repo_root)
-            .ok()
-            .map(|p| p.to_string_lossy().to_string())
-    } else {
-        None
-    };
+    let path_prefix = target_dir
+        .strip_prefix(&workspace.root)
+        .ok()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_string_lossy().to_string());
 
     let results = multi_query_search(
         queries,
         top_k,
         threshold,
+        &workspace.key(),
         language,
         kind,
         path_prefix.as_deref(),
@@ -338,27 +353,36 @@ fn cmd_search(
         println!("{}", serde_json::to_string_pretty(&json_results).unwrap());
     } else {
         if results.is_empty() {
-            let stats = db.get_stats().map_err(|e| format!("DB error: {}", e))?;
+            let stats = db
+                .get_stats(&workspace.key())
+                .map_err(|e| format!("DB error: {}", e))?;
             println!(
                 "No results (searched {} symbols across {} files)",
                 stats.symbol_count, stats.file_count
             );
-            return Ok(());
+        } else {
+            println!(
+                "{:<7} {:<50} Symbol",
+                "Score", "File"
+            );
+            for r in &results {
+                let line_range = match r.end_line {
+                    Some(el) => format!("{}-{}", r.line, el),
+                    None => format!("{}", r.line),
+                };
+                let file_str = format!("{}:{}", r.file_path, line_range);
+                let sig = r.signature.as_deref().unwrap_or(&r.name);
+                println!("{:<7.2} {:<50} {}", r.score, file_str, sig);
+            }
         }
+    }
 
-        println!(
-            "{:<7} {:<50} Symbol",
-            "Score", "File"
+    // Last on stderr, where the pi adapter looks for it.
+    if index_stats.files_remaining > 0 {
+        eprintln!(
+            "Index incomplete: {} new or modified files are not indexed yet, so results may miss them. Search again to continue indexing.",
+            index_stats.files_remaining
         );
-        for r in &results {
-            let line_range = match r.end_line {
-                Some(el) => format!("{}-{}", r.line, el),
-                None => format!("{}", r.line),
-            };
-            let file_str = format!("{}:{}", r.file_path, line_range);
-            let sig = r.signature.as_deref().unwrap_or(&r.name);
-            println!("{:<7.2} {:<50} {}", r.score, file_str, sig);
-        }
     }
 
     Ok(())
@@ -717,11 +741,8 @@ fn cmd_find_idents(
     Ok(())
 }
 
-fn cmd_stats(path: &str) -> Result<(), String> {
-    let target_dir = std::fs::canonicalize(path)
-        .map_err(|e| format!("Cannot resolve path {}: {}", path, e))?;
-    let repo_root = find_repo_root(&target_dir);
-    let db_path = resolve_db_path(None, &repo_root);
+fn cmd_stats(path: &str, db_arg: Option<&str>) -> Result<(), String> {
+    let (_, workspace, db_path) = locate(path, db_arg)?;
 
     if !db_path.exists() {
         println!("No index found at {}", db_path.display());
@@ -730,11 +751,20 @@ fn cmd_stats(path: &str) -> Result<(), String> {
     }
 
     let db = SearchDB::open(&db_path).map_err(|e| format!("DB error: {}", e))?;
-    let stats = db.get_stats().map_err(|e| format!("DB error: {}", e))?;
+    let stats = db
+        .get_stats(&workspace.key())
+        .map_err(|e| format!("DB error: {}", e))?;
 
     println!("Index: {}", db_path.display());
+    println!("Workspace: {}", workspace.root.display());
     println!("Files: {}", stats.file_count);
     println!("Symbols: {}", stats.symbol_count);
+    println!(
+        "Stored across {} workspace{}: {} symbols",
+        stats.workspace_count,
+        if stats.workspace_count == 1 { "" } else { "s" },
+        stats.stored_symbol_count
+    );
 
     Ok(())
 }
@@ -753,6 +783,8 @@ fn main() {
             threshold,
             language,
             kind,
+            index_budget,
+            db,
             json,
         } => cmd_search(
             &queries,
@@ -761,6 +793,8 @@ fn main() {
             threshold,
             language.as_deref(),
             kind.as_deref(),
+            index_budget,
+            db.as_deref(),
             json,
         ),
         Commands::Symbols {
@@ -797,7 +831,7 @@ fn main() {
             role,
             json,
         } => cmd_find_idents(&name, &path, context, role.as_deref(), json),
-        Commands::Stats { path } => cmd_stats(&path),
+        Commands::Stats { path, db } => cmd_stats(&path, db.as_deref()),
     };
 
     if let Err(e) = result {

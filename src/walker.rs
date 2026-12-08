@@ -1,5 +1,6 @@
 //! File discovery with gitignore-aware walking using the `ignore` crate.
 
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::WalkBuilder;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -37,6 +38,36 @@ pub struct CollectResult {
     pub skipped: usize,
 }
 
+/// For a directory inside a jj workspace with no `.git` (any jj workspace
+/// but a colocated main one), the .gitignore files in its ancestors up to
+/// the workspace root, each anchored at its own directory. `None` elsewhere.
+///
+/// The ignore crate only honours .gitignore inside a git repository, and
+/// relaxing that makes it read every ancestor's .gitignore up to `/`, which
+/// neither git nor jj does. So in these workspaces the crate reads only the
+/// files inside the walk, and these cover the ancestors.
+fn jj_ancestor_ignores(dir: &Path) -> Option<Vec<Gitignore>> {
+    let canonical = std::fs::canonicalize(dir).ok()?;
+    let root = canonical
+        .ancestors()
+        .find(|d| d.join(".jj").is_dir() || d.join(".git").exists())?;
+    if root.join(".git").exists() {
+        return None;
+    }
+    let ignores = canonical
+        .ancestors()
+        .skip(1)
+        .take_while(|d| d.starts_with(root))
+        .filter(|d| d.join(".gitignore").is_file())
+        .filter_map(|d| {
+            let mut builder = GitignoreBuilder::new(d);
+            builder.add(d.join(".gitignore"));
+            builder.build().ok()
+        })
+        .collect();
+    Some(ignores)
+}
+
 /// Collect supported source files from a directory, respecting .gitignore.
 pub fn collect_files(dir: &Path, max_files: usize) -> CollectResult {
     let supported_exts: HashSet<&str> = get_supported_extensions().into_iter().collect();
@@ -44,13 +75,30 @@ pub fn collect_files(dir: &Path, max_files: usize) -> CollectResult {
     let mut found = Vec::new();
     let mut skipped = 0;
 
-    let walker = WalkBuilder::new(dir)
+    let mut builder = WalkBuilder::new(dir);
+    builder
         .hidden(true) // skip hidden files/dirs
         .git_ignore(true) // respect .gitignore
         .git_global(true)
         .git_exclude(true)
-        .sort_by_file_name(|a, b| a.cmp(b)) // deterministic output
-        .build();
+        .sort_by_file_name(|a, b| a.cmp(b)); // deterministic output
+    if let Some(ignores) = jj_ancestor_ignores(dir) {
+        let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let walk_root = dir.to_path_buf();
+        builder.require_git(false).parents(false);
+        builder.filter_entry(move |entry| {
+            // Match against the canonical path the ignore files are anchored to.
+            let Ok(rel) = entry.path().strip_prefix(&walk_root) else {
+                return true;
+            };
+            let path = canonical.join(rel);
+            let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
+            !ignores
+                .iter()
+                .any(|gi| gi.matched_path_or_any_parents(&path, is_dir).is_ignore())
+        });
+    }
+    let walker = builder.build();
 
     for entry in walker {
         let entry = match entry {
