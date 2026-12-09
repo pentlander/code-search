@@ -49,6 +49,47 @@ pub struct Stats {
     pub stored_symbol_count: i64,
 }
 
+/// One trunk commit with its embedding.
+pub struct CommitRow {
+    pub hash: String,
+    pub author: String,
+    /// Author date, ISO 8601.
+    pub date: String,
+    pub title: String,
+    pub body: String,
+    pub files: Vec<String>,
+    pub embedding: Vec<f32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CommitResult {
+    pub hash: String,
+    pub author: String,
+    pub date: String,
+    pub title: String,
+    pub body: String,
+    pub files: Vec<String>,
+    pub score: f64,
+}
+
+/// Commit history tables. Created with IF NOT EXISTS on every open, so
+/// adding them did not need a schema version bump that would discard the
+/// code index. Commits belong to the repository, not to a workspace.
+const COMMIT_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS commits (
+        hash TEXT PRIMARY KEY,
+        author TEXT NOT NULL,
+        date TEXT NOT NULL,
+        title TEXT NOT NULL,
+        body TEXT NOT NULL,
+        embedding BLOB NOT NULL
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS commit_files (
+        hash TEXT NOT NULL,
+        path TEXT NOT NULL,
+        PRIMARY KEY (hash, path)
+    ) WITHOUT ROWID;";
+
 pub struct SymbolRow {
     pub file_path: String,
     pub file_hash: String,
@@ -84,6 +125,7 @@ impl SearchDB {
 
         let mut db = Self { conn };
         db.init_schema()?;
+        db.conn.execute_batch(COMMIT_SCHEMA)?;
         Ok(db)
     }
 
@@ -492,6 +534,206 @@ impl SearchDB {
             workspace_count,
             stored_symbol_count,
         })
+    }
+}
+
+// ─── Commit history ────────────────────────────────────────────────────
+
+impl SearchDB {
+    pub fn get_meta(&self, key: &str) -> SqlResult<Option<String>> {
+        self.conn
+            .query_row("SELECT value FROM meta WHERE key = ?", params![key], |r| r.get(0))
+            .optional()
+    }
+
+    pub fn set_meta(&mut self, key: &str, value: &str) -> SqlResult<()> {
+        self.conn
+            .execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", params![key, value])
+            .map(|_| ())
+    }
+
+    pub fn commit_hashes(&self) -> SqlResult<std::collections::HashSet<String>> {
+        let mut stmt = self.conn.prepare("SELECT hash FROM commits")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        rows.collect()
+    }
+
+    pub fn insert_commits(&mut self, commits: &[CommitRow]) -> SqlResult<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        {
+            let mut insert = tx.prepare_cached(
+                "INSERT OR REPLACE INTO commits (hash, author, date, title, body, embedding)
+                 VALUES (?, ?, ?, ?, ?, ?)",
+            )?;
+            let mut clear_files = tx.prepare_cached("DELETE FROM commit_files WHERE hash = ?")?;
+            let mut insert_file =
+                tx.prepare_cached("INSERT OR IGNORE INTO commit_files (hash, path) VALUES (?, ?)")?;
+            for c in commits {
+                let embedding: &[u8] = bytemuck::cast_slice(&c.embedding);
+                insert.execute(params![c.hash, c.author, c.date, c.title, c.body, embedding])?;
+                clear_files.execute(params![c.hash])?;
+                for path in &c.files {
+                    insert_file.execute(params![c.hash, path])?;
+                }
+            }
+        }
+        tx.commit()
+    }
+
+    /// Forget which trunk tip the commit index matches, before a rebuild.
+    pub fn clear_commit_tip(&mut self) -> SqlResult<()> {
+        self.conn
+            .execute(
+                "DELETE FROM meta WHERE key IN ('commits_trunk', 'commits_tip')",
+                [],
+            )
+            .map(|_| ())
+    }
+
+    /// Finish a commit indexing run atomically: if the stored tip is still
+    /// `expected_tip` (no concurrent run finished first), delete commits not
+    /// in `keep` (when given) and record the new trunk and tip. Returns how
+    /// many commits were deleted. If another run got there first, change
+    /// nothing; the next run reconciles from that run's tip.
+    pub fn finalize_commits(
+        &mut self,
+        expected_tip: Option<&str>,
+        keep: Option<&std::collections::HashSet<String>>,
+        trunk: &str,
+        tip: &str,
+    ) -> SqlResult<usize> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'commits_tip'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if current.as_deref() != expected_tip {
+            return Ok(0);
+        }
+        let mut removed = 0;
+        if let Some(keep) = keep {
+            let gone: Vec<String> = {
+                let mut stmt = tx.prepare("SELECT hash FROM commits")?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                rows.filter(|h| h.as_ref().map_or(true, |h| !keep.contains(h)))
+                    .collect::<SqlResult<_>>()?
+            };
+            for hash in &gone {
+                tx.execute("DELETE FROM commits WHERE hash = ?", params![hash])?;
+                tx.execute("DELETE FROM commit_files WHERE hash = ?", params![hash])?;
+            }
+            removed = gone.len();
+        }
+        for (key, value) in [("commits_trunk", trunk), ("commits_tip", tip)] {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                params![key, value],
+            )?;
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    pub fn commit_count(&self) -> SqlResult<i64> {
+        self.conn.query_row("SELECT count(*) FROM commits", [], |r| r.get(0))
+    }
+
+    /// Rank commits by L2² distance to the query. Optional filters: commits
+    /// touching `path` (a file, or anything under a directory), an author
+    /// name containing `author`, an author date on or after `since`
+    /// (compared as ISO 8601 text, so `2026-11` and `2026-11-15` work).
+    pub fn search_commits(
+        &self,
+        query_embedding: &[f32],
+        top_k: usize,
+        path: Option<&str>,
+        author: Option<&str>,
+        since: Option<&str>,
+    ) -> SqlResult<Vec<CommitResult>> {
+        let mut where_clauses: Vec<&str> = Vec::new();
+        let mut values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
+        if let Some(p) = path {
+            where_clauses.push(
+                "EXISTS (SELECT 1 FROM commit_files f WHERE f.hash = c.hash
+                         AND (f.path = ? OR (f.path >= ? AND f.path < ?)))",
+            );
+            values.push(Box::new(p.to_string()));
+            values.push(Box::new(format!("{p}/")));
+            values.push(Box::new(format!("{p}0")));
+        }
+        if let Some(a) = author {
+            // instr, not LIKE: % and _ in a name are literal.
+            where_clauses.push("instr(lower(c.author), lower(?)) > 0");
+            values.push(Box::new(a.to_string()));
+        }
+        if let Some(d) = since {
+            where_clauses.push("c.date >= ?");
+            values.push(Box::new(d.to_string()));
+        }
+        let sql = format!(
+            "SELECT c.hash, c.embedding FROM commits c {}",
+            if where_clauses.is_empty() {
+                String::new()
+            } else {
+                format!("WHERE {}", where_clauses.join(" AND "))
+            }
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let refs: Vec<&dyn rusqlite::types::ToSql> = values.iter().map(|v| v.as_ref()).collect();
+        let mut rows = stmt.query(refs.as_slice())?;
+        let mut scored: Vec<(f64, String)> = Vec::new();
+        while let Some(row) = rows.next()? {
+            let blob = row.get_ref(1)?.as_blob()?;
+            let emb: Vec<f32> = blob
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_ne_bytes(*b))
+                .collect();
+            let dist = f32::l2sq(query_embedding, &emb).unwrap_or(f64::MAX);
+            scored.push((dist, row.get(0)?));
+        }
+        scored.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        scored.truncate(top_k);
+
+        let mut detail = self.conn.prepare_cached(
+            "SELECT author, date, title, body FROM commits WHERE hash = ?",
+        )?;
+        let mut files = self
+            .conn
+            .prepare_cached("SELECT path FROM commit_files WHERE hash = ? ORDER BY path")?;
+        let mut results = Vec::new();
+        for (dist, hash) in scored {
+            // A concurrent rebuild may have dropped it since the scan.
+            let Some((author, date, title, body)) = detail
+                .query_row(params![hash], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
+                .optional()?
+            else {
+                continue;
+            };
+            let files = files
+                .query_map(params![hash], |r| r.get(0))?
+                .collect::<SqlResult<Vec<String>>>()?;
+            results.push(CommitResult {
+                hash,
+                author,
+                date,
+                title,
+                body,
+                files,
+                score: 1.0 - dist / 2.0,
+            });
+        }
+        Ok(results)
     }
 }
 

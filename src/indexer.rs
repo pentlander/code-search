@@ -33,11 +33,29 @@ const PROGRESS_INTERVAL: Duration = Duration::from_secs(2);
 /// tests substitute a deterministic stand-in.
 pub trait Embed {
     fn embed(&mut self, texts: &[String], is_query: bool) -> Result<Vec<Vec<f32>>, String>;
+
+    /// Embed documents with a token limit other than the default.
+    fn embed_documents(
+        &mut self,
+        texts: &[String],
+        max_tokens: usize,
+    ) -> Result<Vec<Vec<f32>>, String> {
+        let _ = max_tokens;
+        self.embed(texts, false)
+    }
 }
 
 impl Embed for Embedder {
     fn embed(&mut self, texts: &[String], is_query: bool) -> Result<Vec<Vec<f32>>, String> {
         Embedder::embed(self, texts, is_query)
+    }
+
+    fn embed_documents(
+        &mut self,
+        texts: &[String],
+        max_tokens: usize,
+    ) -> Result<Vec<Vec<f32>>, String> {
+        self.embed_raw(texts, max_tokens)
     }
 }
 

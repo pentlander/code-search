@@ -346,13 +346,17 @@ impl Embedder {
         } else {
             texts.to_vec()
         };
+        self.embed_raw(&prefixed, MAX_LENGTH)
+    }
 
+    /// Embed texts as given (no query prefix), truncated to `max_len` tokens.
+    pub fn embed_raw(&mut self, prefixed: &[String], max_len: usize) -> Result<Vec<Vec<f32>>, String> {
         let mut results = Vec::new();
         let batch_size = 32;
 
         for chunk in prefixed.chunks(batch_size) {
             let chunk_vec: Vec<String> = chunk.to_vec();
-            let (input_ids, attention_mask) = self.tokenize_batch(&chunk_vec, MAX_LENGTH);
+            let (input_ids, attention_mask) = self.tokenize_batch(&chunk_vec, max_len);
 
             let hidden = self
                 .model

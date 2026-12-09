@@ -10,3 +10,4 @@ pub mod model;
 pub mod indexer;
 pub mod search;
 pub mod workspace;
+pub mod history;
